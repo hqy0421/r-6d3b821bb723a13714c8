@@ -196,7 +196,7 @@ events:
   enable: true
   cleanup:
     ttl: "24h"                  # Time-to-live for events
-    maxEventsPerCRQ: 100        # Maximum events per ClusterResourceQuota
+    maxEventsPerCRQ: 100        # Maximum events per ClusterResourceQuota incarnation
     interval: "1h"              # Cleanup interval
   recording:
     controllerComponent: "pac-quota-controller-controller"

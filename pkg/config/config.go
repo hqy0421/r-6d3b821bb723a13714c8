@@ -158,7 +158,8 @@ func SetupFlags(cmd *cobra.Command) {
 	cmd.Flags().String("events-config-path", "/etc/pac-quota-controller/events/event-config.yaml",
 		"Path to the events configuration file.")
 	cmd.Flags().String("events-ttl", "24h", "Time-to-live for events before cleanup.")
-	cmd.Flags().Int("events-max-events-per-crq", 100, "Maximum number of events to retain per ClusterResourceQuota.")
+	cmd.Flags().Int("events-max-events-per-crq", 100,
+		"Maximum number of events to retain per ClusterResourceQuota incarnation (name+UID).")
 	cmd.Flags().String("events-cleanup-interval", "1h", "Interval for running event cleanup.")
 
 	// Bind flags to viper

@@ -7,6 +7,7 @@ import (
 
 	"go.uber.org/zap"
 	eventsv1 "k8s.io/api/events/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -38,7 +39,10 @@ const (
 type CleanupConfig struct {
 	// MaxAge is the maximum age for events before cleanup
 	MaxAge time.Duration
-	// MaxEventsPerCRQ is the maximum number of events to keep per CRQ
+	// MaxEventsPerCRQ is the maximum number of events to keep per live quota
+	// incarnation (one CRQ name+UID). A quota deleted and recreated under the
+	// same name is a new incarnation with its own budget; stored events that
+	// carry no UID get no count budget and are only removed by MaxAge.
 	MaxEventsPerCRQ int
 	// CleanupInterval is how often to run cleanup
 	CleanupInterval time.Duration
@@ -108,6 +112,23 @@ func (m *EventCleanupManager) Start(ctx context.Context) {
 	}
 }
 
+// crqInstance identifies one incarnation of a ClusterResourceQuota. Events
+// recorded against the same name but a different UID belong to different
+// quotas: deleting a quota and recreating it under the same name starts a
+// fresh object with a fresh UID. Each incarnation therefore keeps its own
+// retention budget, so events from the old quota cannot crowd out the new
+// one's. An empty UID marks events that predate UID tagging (or were
+// translated from core/v1); they cannot be attributed to any incarnation.
+type crqInstance struct {
+	name string
+	uid  string
+}
+
+// instanceForEvent returns the quota incarnation an event belongs to.
+func instanceForEvent(e *eventsv1.Event) crqInstance {
+	return crqInstance{name: e.Regarding.Name, uid: string(e.Regarding.UID)}
+}
+
 // cleanup performs the actual event cleanup
 func (m *EventCleanupManager) cleanup(ctx context.Context) error {
 	allEvents, err := m.getPACEvents(ctx)
@@ -120,18 +141,21 @@ func (m *EventCleanupManager) cleanup(ctx context.Context) error {
 		return nil
 	}
 
-	// Group events by the CRQ they were recorded against.
-	eventsByCRQ := make(map[string][]eventsv1.Event)
+	// Group events by the quota incarnation they were recorded against, not
+	// just by name: a recreated quota reusing an old name must be kept separate
+	// from the events recorded against the deleted object.
+	eventsByInstance := make(map[crqInstance][]eventsv1.Event)
 	for _, event := range allEvents {
-		eventsByCRQ[event.Regarding.Name] = append(eventsByCRQ[event.Regarding.Name], event)
+		inst := instanceForEvent(&event)
+		eventsByInstance[inst] = append(eventsByInstance[inst], event)
 	}
 
 	var deletedCount int
 	cutoff := time.Now().Add(-m.config.MaxAge)
 
-	// Process each CRQ's events
-	for crqName, crqEvents := range eventsByCRQ {
-		deleted := m.cleanupEventsForCRQ(ctx, crqName, crqEvents, cutoff)
+	// Process each incarnation's events
+	for inst, instEvents := range eventsByInstance {
+		deleted := m.cleanupEventsForInstance(ctx, inst, instEvents, cutoff)
 		deletedCount += deleted
 	}
 
@@ -158,14 +182,17 @@ func (m *EventCleanupManager) getPACEvents(ctx context.Context) ([]eventsv1.Even
 	return pac, nil
 }
 
-// cleanupEventsForCRQ cleans up events for a specific CRQ
-func (m *EventCleanupManager) cleanupEventsForCRQ(ctx context.Context, crqName string,
+// cleanupEventsForInstance cleans up events belonging to a single quota
+// incarnation. Events older than the cutoff are deleted first; only then is the
+// per-instance count cap applied, so an instance that is over the cap purely
+// because of expired events is not trimmed further.
+func (m *EventCleanupManager) cleanupEventsForInstance(ctx context.Context, inst crqInstance,
 	events []eventsv1.Event, cutoff time.Time) int {
 
 	var toDelete []eventsv1.Event
 	var validEvents []eventsv1.Event
 
-	// First pass: remove events older than MaxAge
+	// First pass: remove events whose most recent observation is older than MaxAge.
 	for _, event := range events {
 		if eventTime(&event).Before(cutoff) {
 			toDelete = append(toDelete, event)
@@ -174,10 +201,20 @@ func (m *EventCleanupManager) cleanupEventsForCRQ(ctx context.Context, crqName s
 		}
 	}
 
-	// Second pass: if we still have too many events, keep only the most recent
-	if len(validEvents) > m.config.MaxEventsPerCRQ {
-		sort.Slice(validEvents, func(i, j int) bool {
-			return eventTime(&validEvents[i]).After(eventTime(&validEvents[j]))
+	// Second pass: if the instance still has too many events, keep only the most
+	// recent. Events with no UID predate instance tagging, so they are only
+	// aged out above — they get no count budget of their own and must never
+	// consume a live instance's budget.
+	if inst.uid != "" && len(validEvents) > m.config.MaxEventsPerCRQ {
+		sort.SliceStable(validEvents, func(i, j int) bool {
+			ti, tj := eventTime(&validEvents[i]), eventTime(&validEvents[j])
+			if !ti.Equal(tj) {
+				return ti.After(tj)
+			}
+			// Identical timestamps are common (events sharing a reconcile).
+			// Order by name so the surviving set does not depend on map or
+			// list ordering.
+			return validEvents[i].Name < validEvents[j].Name
 		})
 
 		// Mark excess events for deletion
@@ -185,29 +222,58 @@ func (m *EventCleanupManager) cleanupEventsForCRQ(ctx context.Context, crqName s
 		toDelete = append(toDelete, excess...)
 	}
 
-	// Delete the events
+	// Delete the events. Each delete carries the resourceVersion observed at
+	// list time: if the event was refreshed (its series advanced) or removed by
+	// another cleanup pass in the meantime, the delete is skipped instead of
+	// destroying the newer record.
 	deletedCount := 0
-	for _, event := range toDelete {
-		if err := m.client.Delete(ctx, &event); err != nil {
-			m.logger.Error("Failed to delete event",
-				zap.Error(err),
-				zap.String("event", event.Name),
-				zap.String("crq_name", crqName),
-				zap.String("reason", event.Reason))
-		} else {
-			deletedCount++
-			metrics.EventsCleanedTotal.Inc()
-			m.logger.Debug("Deleted old event",
-				zap.String("event", event.Name),
-				zap.String("crq_name", crqName),
-				zap.String("reason", event.Reason),
-				zap.Duration("age", time.Since(eventTime(&event))))
+	for i := range toDelete {
+		event := toDelete[i]
+		var opts []client.DeleteOption
+		if event.ResourceVersion != "" {
+			rv := event.ResourceVersion
+			opts = append(opts, client.Preconditions{ResourceVersion: &rv})
 		}
+
+		if err := m.client.Delete(ctx, &event, opts...); err != nil {
+			switch {
+			case apierrors.IsNotFound(err):
+				// Already removed by a concurrent cleanup pass; not our deletion.
+				m.logger.Debug("Event already deleted, skipping",
+					zap.String("event", event.Name),
+					zap.String("crq_name", inst.name),
+					zap.String("crq_uid", inst.uid))
+			case apierrors.IsConflict(err):
+				// Refreshed since we listed it — leave the newer record alone.
+				m.logger.Debug("Event changed since listing, skipping delete",
+					zap.String("event", event.Name),
+					zap.String("crq_name", inst.name),
+					zap.String("crq_uid", inst.uid))
+			default:
+				m.logger.Error("Failed to delete event",
+					zap.Error(err),
+					zap.String("event", event.Name),
+					zap.String("crq_name", inst.name),
+					zap.String("crq_uid", inst.uid),
+					zap.String("reason", event.Reason))
+			}
+			continue
+		}
+
+		deletedCount++
+		metrics.EventsCleanedTotal.Inc()
+		m.logger.Debug("Deleted old event",
+			zap.String("event", event.Name),
+			zap.String("crq_name", inst.name),
+			zap.String("crq_uid", inst.uid),
+			zap.String("reason", event.Reason),
+			zap.Duration("age", time.Since(eventTime(&event))))
 	}
 
 	if deletedCount > 0 {
 		m.logger.Debug("Cleaned up events for CRQ",
-			zap.String("crq_name", crqName),
+			zap.String("crq_name", inst.name),
+			zap.String("crq_uid", inst.uid),
 			zap.Int("deleted_count", deletedCount),
 			zap.Int("remaining_count", len(events)-deletedCount))
 	}

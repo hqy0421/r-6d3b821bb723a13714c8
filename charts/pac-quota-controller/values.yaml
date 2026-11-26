@@ -88,7 +88,9 @@ events:
   cleanup:
     # Time-to-live for events (default: 24h)
     ttl: "24h"
-    # Maximum number of events to retain per ClusterResourceQuota (default: 100)
+    # Maximum number of events to retain per ClusterResourceQuota incarnation
+    # (name+UID); a recreated quota with the same name gets its own budget
+    # (default: 100)
     maxEventsPerCRQ: 100
     # Cleanup interval (default: 1h)
     interval: "1h"
